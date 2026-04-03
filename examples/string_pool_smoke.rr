@@ -1,0 +1,30 @@
+import "../src/lib.rr"
+
+fn main() {
+  let pool = string_pool_new(2L)
+
+  let a0 = string_pool_intern(pool, "alpha")
+  pool = a0.pool
+
+  let b0 = string_pool_intern(pool, "beta")
+  pool = b0.pool
+
+  let a1 = string_pool_intern(pool, "alpha")
+  pool = a1.pool
+
+  let stats = string_pool_stats(pool)
+
+  print(a0.id)
+  print(b0.id)
+  print(a1.id)
+  print(a0.inserted)
+  print(a1.inserted)
+  print(string_pool_get(pool, a0.id))
+  print(string_pool_get(pool, b0.id))
+  print(stats.count)
+  print(stats.used)
+  print(stats.active_chunks)
+  return 0L
+}
+
+print(main())

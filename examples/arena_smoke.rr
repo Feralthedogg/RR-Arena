@@ -1,0 +1,30 @@
+import "../src/lib.rr"
+
+fn main() {
+  let arena = arena_new(2L)
+
+  let first = arena_push(arena, 10.0)
+  arena = first.arena
+
+  let aligned = arena_align(arena, 16L)
+  arena = aligned.arena
+
+  let chunk = arena_alloc_slice(arena, [20.0, 30.0, 40.0])
+  arena = chunk.arena
+
+  let stats = arena_stats(arena)
+  let first_value = arena_first(arena, first.span)
+  let chunk_values = arena_load(arena, chunk.span)
+  let snapshot = arena_snapshot(arena)
+  print(aligned.padding)
+  print(stats.active_chunks)
+  print(stats.capacity)
+  print(stats.remaining)
+  print(stats.chained_slack)
+  print(first_value)
+  print(chunk_values)
+  print(snapshot)
+  return 0L
+}
+
+print(main())

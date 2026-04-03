@@ -1,0 +1,1138 @@
+// Pure RR arena allocator:
+// - numeric chunk chain for slot-based arena storage
+// - logical alignment in slot units, not hardware pointer alignment
+// - raw-byte-backed string pool for compact string interning
+import r * as base from "base"
+
+fn arena_error(message) {
+  base.stop(message)
+}
+
+fn arena_require_non_negative(value, label) {
+  if (value < 0L) {
+    arena_error(paste0(label, " must be >= 0"))
+  }
+  return value
+}
+
+fn arena_require_positive(value, label) {
+  if (value <= 0L) {
+    arena_error(paste0(label, " must be > 0"))
+  }
+  return value
+}
+
+fn arena_normalize_capacity(requested_capacity) {
+  if (requested_capacity < 1L) {
+    return 1L
+  }
+  return requested_capacity
+}
+
+fn arena_is_power_of_two(value) {
+  let n = arena_require_positive(value, "alignment_bytes")
+
+  if (n == 1L) {
+    return true
+  }
+
+  if ((n % 2L) != 0L) {
+    return false
+  }
+
+  return arena_is_power_of_two(n / 2L)
+}
+
+fn arena_validate_alignment(alignment_bytes) {
+  let requested = arena_require_positive(alignment_bytes, "alignment_bytes")
+
+  if (!arena_is_power_of_two(requested)) {
+    arena_error("alignment_bytes must be a power of two")
+  }
+
+  return requested
+}
+
+fn arena_int_gcd(lhs, rhs) {
+  let a = arena_require_positive(lhs, "lhs")
+  let b = arena_require_positive(rhs, "rhs")
+
+  if (b == 0L) {
+    return a
+  }
+
+  return arena_int_gcd(b, a % b)
+}
+
+fn arena_alignment_slots_impl(slot_bytes, alignment_bytes) {
+  let stride_bytes = arena_require_positive(slot_bytes, "slot_bytes")
+  let requested_bytes = arena_require_positive(alignment_bytes, "alignment_bytes")
+  let common = arena_int_gcd(stride_bytes, requested_bytes)
+  return requested_bytes / common
+}
+
+fn arena_alignment_padding_impl(used_slots, slot_bytes, alignment_bytes) {
+  let align_slots = arena_alignment_slots_impl(slot_bytes, alignment_bytes)
+  let remainder = used_slots % align_slots
+
+  if (remainder == 0L) {
+    return 0L
+  }
+
+  return align_slots - remainder
+}
+
+fn arena_next_capacity(current_capacity, minimum_capacity) {
+  let grown = arena_normalize_capacity(current_capacity)
+  let wanted = arena_normalize_capacity(minimum_capacity)
+
+  while (grown < wanted) {
+    grown = grown * 2L
+  }
+
+  return grown
+}
+
+fn arena_chunk_key(chunk_id) {
+  return paste0("chunk_", chunk_id)
+}
+
+fn arena_make_span(chunk_id, local_start, span_len, global_slot_start) {
+  let out = NULL
+  out = rr_field_set(out, "chunk", chunk_id)
+  out = rr_field_set(out, "start", local_start)
+  out = rr_field_set(out, "len", span_len)
+  out = rr_field_set(out, "global_start", global_slot_start)
+  return out
+}
+
+fn arena_make_span_words(chunk_id, local_start, span_len, global_slot_start) {
+  return [chunk_id, local_start, span_len, global_slot_start]
+}
+
+fn arena_span_from_words(words) {
+  return arena_make_span(words[1L], words[2L], words[3L], words[4L])
+}
+
+fn arena_span_stop_impl(span) {
+  if (span.len <= 0L) {
+    return span.start - 1L
+  }
+  return span.start + span.len - 1L
+}
+
+fn arena_span_global_stop_impl(span) {
+  if (span.len <= 0L) {
+    return span.global_start - 1L
+  }
+  return span.global_start + span.len - 1L
+}
+
+fn arena_make_numeric_chunk(chunk_capacity, chunk_global_start) {
+  let out = NULL
+  out = rr_field_set(out, "buffer", numeric(chunk_capacity))
+  out = rr_field_set(out, "used", 0L)
+  out = rr_field_set(out, "capacity", chunk_capacity)
+  out = rr_field_set(out, "global_start", chunk_global_start)
+  return out
+}
+
+fn arena_make_raw_chunk(chunk_capacity, chunk_global_start) {
+  let out = NULL
+  out = rr_field_set(out, "buffer", base.raw(chunk_capacity))
+  out = rr_field_set(out, "used", 0L)
+  out = rr_field_set(out, "capacity", chunk_capacity)
+  out = rr_field_set(out, "global_start", chunk_global_start)
+  return out
+}
+
+fn arena_get_chunk(state, chunk_id) {
+  if (chunk_id < 1L) {
+    arena_error("chunk id must be >= 1")
+  }
+
+  if (chunk_id > state.reserved_chunks) {
+    arena_error("chunk id exceeds reserved chunk count")
+  }
+
+  return rr_field_get(state.chunks, arena_chunk_key(chunk_id))
+}
+
+fn arena_set_chunk(state, chunk_id, chunk_state) {
+  state.chunks = rr_field_set(state.chunks, arena_chunk_key(chunk_id), chunk_state)
+  return state
+}
+
+fn arena_current_chunk_impl(state) {
+  return arena_get_chunk(state, state.current_chunk)
+}
+
+fn arena_current_remaining_impl(state) {
+  let chunk_state = arena_current_chunk_impl(state)
+  return chunk_state.capacity - chunk_state.used
+}
+
+fn arena_total_capacity_impl(state) {
+  let total = 0L
+
+  if (state.active_chunks <= 0L) {
+    return 0L
+  }
+
+  for chunk_id in 1L..state.active_chunks {
+    let chunk_state = arena_get_chunk(state, chunk_id)
+    total = total + chunk_state.capacity
+  }
+
+  return total
+}
+
+fn arena_chained_slack_impl(state) {
+  let current_remaining = arena_current_remaining_impl(state)
+  let total_remaining = arena_total_capacity_impl(state) - state.used
+  return total_remaining - current_remaining
+}
+
+fn arena_make_align_result(next_state, padding_slots, padding_span) {
+  let out = NULL
+  out = rr_field_set(out, "arena", next_state)
+  out = rr_field_set(out, "padding", padding_slots)
+  out = rr_field_set(out, "pad_span", padding_span)
+  return out
+}
+
+fn arena_make_push_result(next_state, span_handle, slot_index) {
+  let out = NULL
+  out = rr_field_set(out, "arena", next_state)
+  out = rr_field_set(out, "span", span_handle)
+  out = rr_field_set(out, "index", slot_index)
+  return out
+}
+
+fn arena_activate_numeric_chunk_impl(state, chunk_id, minimum_capacity) {
+  let base_chunk = arena_current_chunk_impl(state)
+  let requested_capacity = arena_next_capacity(base_chunk.capacity, minimum_capacity)
+  let next_start = state.used + 1L
+  let target_chunk = chunk_id
+
+  if (target_chunk <= state.reserved_chunks) {
+    let reused_chunk = arena_get_chunk(state, target_chunk)
+    let next_chunk = reused_chunk
+
+    if (next_chunk.capacity < minimum_capacity) {
+      next_chunk.buffer = numeric(requested_capacity)
+      next_chunk.capacity = requested_capacity
+    }
+
+    next_chunk.used = 0L
+    next_chunk.global_start = next_start
+    state = arena_set_chunk(state, target_chunk, next_chunk)
+  } else {
+    let fresh_chunk = arena_make_numeric_chunk(requested_capacity, next_start)
+    state = arena_set_chunk(state, target_chunk, fresh_chunk)
+    state.reserved_chunks = target_chunk
+  }
+
+  state.active_chunks = target_chunk
+  state.current_chunk = target_chunk
+  return state
+}
+
+fn arena_activate_raw_chunk_impl(state, chunk_id, minimum_capacity) {
+  let base_chunk = arena_current_chunk_impl(state)
+  let requested_capacity = arena_next_capacity(base_chunk.capacity, minimum_capacity)
+  let next_start = state.used + 1L
+  let target_chunk = chunk_id
+
+  if (target_chunk <= state.reserved_chunks) {
+    let reused_chunk = arena_get_chunk(state, target_chunk)
+    let next_chunk = reused_chunk
+
+    if (next_chunk.capacity < minimum_capacity) {
+      next_chunk.buffer = base.raw(requested_capacity)
+      next_chunk.capacity = requested_capacity
+    }
+
+    next_chunk.used = 0L
+    next_chunk.global_start = next_start
+    state = arena_set_chunk(state, target_chunk, next_chunk)
+  } else {
+    let fresh_chunk = arena_make_raw_chunk(requested_capacity, next_start)
+    state = arena_set_chunk(state, target_chunk, fresh_chunk)
+    state.reserved_chunks = target_chunk
+  }
+
+  state.active_chunks = target_chunk
+  state.current_chunk = target_chunk
+  return state
+}
+
+fn arena_ensure_numeric_space_impl(state, needed_slots) {
+  let required_slots = arena_require_non_negative(needed_slots, "needed_slots")
+  if (required_slots <= 0L) {
+    return state
+  }
+
+  if (arena_current_remaining_impl(state) >= required_slots) {
+    return state
+  }
+
+  return arena_activate_numeric_chunk_impl(state, state.active_chunks + 1L, required_slots)
+}
+
+fn arena_ensure_raw_space_impl(state, needed_bytes) {
+  let required_bytes = arena_require_non_negative(needed_bytes, "needed_bytes")
+  if (required_bytes <= 0L) {
+    return state
+  }
+
+  if (arena_current_remaining_impl(state) >= required_bytes) {
+    return state
+  }
+
+  return arena_activate_raw_chunk_impl(state, state.active_chunks + 1L, required_bytes)
+}
+
+fn arena_validate_span(state, span) {
+  let span_len = arena_require_non_negative(span.len, "span.len")
+
+  if (span.chunk < 1L) {
+    arena_error("span.chunk must be >= 1")
+  }
+
+  if (span.chunk > state.active_chunks) {
+    arena_error("span chunk exceeds active chunk count")
+  }
+
+  if (span.start < 1L) {
+    arena_error("span.start must be >= 1")
+  }
+
+  let chunk_state = arena_get_chunk(state, span.chunk)
+
+  if (span_len == 0L) {
+    if (span.start > chunk_state.used + 1L) {
+      arena_error("empty span starts past the current chunk tail")
+    }
+    return span
+  }
+
+  if (arena_span_stop_impl(span) > chunk_state.used) {
+    arena_error("span exceeds initialized chunk range")
+  }
+
+  return span
+}
+
+fn arena_span_index(span, offset) {
+  if (offset < 1L) {
+    arena_error("offset must be >= 1")
+  }
+
+  if (offset > span.len) {
+    arena_error("offset exceeds span.len")
+  }
+
+  return span.start + offset - 1L
+}
+
+fn arena_trim_marks(marks, mark_value) {
+  let count = length(marks)
+  let kept = 0L
+
+  if (count <= 0L) {
+    return integer(0L)
+  }
+
+  for i in 1L..count {
+    if (marks[i] < mark_value) {
+      kept = kept + 1L
+    }
+  }
+
+  let out = integer(kept)
+  if (kept <= 0L) {
+    return out
+  }
+
+  let cursor = 1L
+  for i in 1L..count {
+    if (marks[i] < mark_value) {
+      out[cursor] = marks[i]
+      cursor = cursor + 1L
+    }
+  }
+
+  return out
+}
+
+fn string_pool_take_chars(values, count) {
+  let keep_count = arena_require_non_negative(count, "count")
+  let out = character(keep_count)
+
+  if (keep_count <= 0L) {
+    return out
+  }
+
+  for i in 1L..keep_count {
+    out[i] = values[i]
+  }
+
+  return out
+}
+
+fn string_pool_take_ints(values, count) {
+  let keep_count = arena_require_non_negative(count, "count")
+  let out = integer(keep_count)
+
+  if (keep_count <= 0L) {
+    return out
+  }
+
+  for i in 1L..keep_count {
+    out[i] = values[i]
+  }
+
+  return out
+}
+
+fn string_pool_make_result(next_pool, pool_id, span_handle, inserted_flag) {
+  let out = NULL
+  out = rr_field_set(out, "pool", next_pool)
+  out = rr_field_set(out, "id", pool_id)
+  out = rr_field_set(out, "span", span_handle)
+  out = rr_field_set(out, "inserted", inserted_flag)
+  return out
+}
+
+fn string_pool_make_mark_result(next_pool, mark_record) {
+  let out = NULL
+  out = rr_field_set(out, "pool", next_pool)
+  out = rr_field_set(out, "mark", mark_record)
+  return out
+}
+
+fn string_pool_validate_id(pool, pool_id) {
+  let valid_id = arena_require_positive(pool_id, "pool_id")
+
+  if (valid_id > length(pool.keys)) {
+    arena_error("string pool id exceeds interned string count")
+  }
+
+  return valid_id
+}
+
+fn string_storage_new(requested_capacity) {
+  let default_capacity = arena_normalize_capacity(
+    arena_require_non_negative(requested_capacity, "capacity")
+  )
+  let first_chunk = arena_make_raw_chunk(default_capacity, 1L)
+  let chunks_record = rr_field_set(NULL, arena_chunk_key(1L), first_chunk)
+  let state = NULL
+
+  state = rr_field_set(state, "chunks", chunks_record)
+  state = rr_field_set(state, "active_chunks", 1L)
+  state = rr_field_set(state, "reserved_chunks", 1L)
+  state = rr_field_set(state, "current_chunk", 1L)
+  state = rr_field_set(state, "used", 0L)
+  state = rr_field_set(state, "default_chunk_capacity", default_capacity)
+  state = rr_field_set(state, "marks", integer(0L))
+  return state
+}
+
+fn string_storage_alloc(state, len) {
+  let count = arena_require_non_negative(len, "len")
+  let next_state = arena_ensure_raw_space_impl(state, count)
+  let active_chunk_id = next_state.current_chunk
+  let active_chunk = arena_get_chunk(next_state, active_chunk_id)
+  let local_start = active_chunk.used + 1L
+  let global_start = active_chunk.global_start + active_chunk.used
+  let span_words = arena_make_span_words(active_chunk_id, local_start, count, global_start)
+  let out = NULL
+
+  active_chunk.used = active_chunk.used + count
+  let committed_state = arena_set_chunk(next_state, active_chunk_id, active_chunk)
+  committed_state.used = committed_state.used + count
+
+  out = rr_field_set(out, "state", committed_state)
+  out = rr_field_set(out, "span", arena_span_from_words(span_words))
+  return out
+}
+
+fn string_storage_store(state, span, bytes) {
+  let checked_span = arena_validate_span(state, span)
+
+  if (length(bytes) != checked_span.len) {
+    arena_error("string storage length must match span.len")
+  }
+
+  if (checked_span.len <= 0L) {
+    return state
+  }
+
+  let chunk_state = arena_get_chunk(state, checked_span.chunk)
+  for i in 1L..checked_span.len {
+    chunk_state.buffer[checked_span.start + i - 1L] = bytes[i]
+  }
+
+  return arena_set_chunk(state, checked_span.chunk, chunk_state)
+}
+
+fn string_storage_alloc_bytes(state, bytes) {
+  let reserved = string_storage_alloc(state, length(bytes))
+  let stored_state = string_storage_store(reserved.state, reserved.span, bytes)
+  let out = NULL
+  out = rr_field_set(out, "state", stored_state)
+  out = rr_field_set(out, "span", reserved.span)
+  return out
+}
+
+fn string_storage_load(state, span) {
+  let checked_span = arena_validate_span(state, span)
+
+  if (checked_span.len <= 0L) {
+    return base.raw(0L)
+  }
+
+  let chunk_state = arena_get_chunk(state, checked_span.chunk)
+  let out = base.raw(checked_span.len)
+
+  for i in 1L..checked_span.len {
+    out[i] = chunk_state.buffer[checked_span.start + i - 1L]
+  }
+
+  return out
+}
+
+fn string_storage_mark(state) {
+  let saved_mark = state.used
+  let marked_state = state
+  let out = NULL
+
+  marked_state.marks = c(marked_state.marks, saved_mark)
+  out = rr_field_set(out, "state", marked_state)
+  out = rr_field_set(out, "mark", saved_mark)
+  return out
+}
+
+fn string_storage_rewind(state, mark_value) {
+  let target = arena_require_non_negative(mark_value, "mark")
+
+  if (target > state.used) {
+    arena_error("string storage mark exceeds used bytes")
+  }
+
+  let target_chunk_id = 1L
+  let local_used = 0L
+
+  for chunk_id in 1L..state.active_chunks {
+    let chunk_state = arena_get_chunk(state, chunk_id)
+    let chunk_start = chunk_state.global_start
+    let chunk_stop = chunk_start + chunk_state.used - 1L
+
+    if (target >= chunk_start) {
+      target_chunk_id = chunk_id
+      if (chunk_state.used <= 0L) {
+        local_used = 0L
+      } else if (target <= chunk_stop) {
+        local_used = target - chunk_start + 1L
+      } else {
+        local_used = chunk_state.used
+      }
+    }
+  }
+
+  for chunk_id in 1L..state.active_chunks {
+    let chunk_name = arena_chunk_key(chunk_id)
+    let chunk_state = rr_field_get(state.chunks, chunk_name)
+
+    if (chunk_id == target_chunk_id) {
+      chunk_state.used = local_used
+    } else if (chunk_id > target_chunk_id) {
+      chunk_state.used = 0L
+    }
+
+    state.chunks = rr_field_set(state.chunks, chunk_name, chunk_state)
+  }
+
+  state.used = target
+  state.active_chunks = target_chunk_id
+  state.current_chunk = target_chunk_id
+  state.marks = arena_trim_marks(state.marks, target)
+  return state
+}
+
+export fn arena_new(requested_capacity) {
+  let default_capacity = arena_normalize_capacity(
+    arena_require_non_negative(requested_capacity, "capacity")
+  )
+  let first_chunk = arena_make_numeric_chunk(default_capacity, 1L)
+  let chunks_record = rr_field_set(NULL, arena_chunk_key(1L), first_chunk)
+  let state = NULL
+
+  state = rr_field_set(state, "chunks", chunks_record)
+  state = rr_field_set(state, "active_chunks", 1L)
+  state = rr_field_set(state, "reserved_chunks", 1L)
+  state = rr_field_set(state, "current_chunk", 1L)
+  state = rr_field_set(state, "used", 0L)
+  state = rr_field_set(state, "default_chunk_capacity", default_capacity)
+  state = rr_field_set(state, "slot_bytes", 8L)
+  state = rr_field_set(state, "marks", integer(0L))
+  return state
+}
+
+export fn arena_default() {
+  return arena_new(64L)
+}
+
+export fn arena_slot_bytes(arena) {
+  return arena.slot_bytes
+}
+
+export fn arena_capacity(arena) {
+  return arena_total_capacity_impl(arena)
+}
+
+export fn arena_current_capacity(arena) {
+  return arena_current_chunk_impl(arena).capacity
+}
+
+export fn arena_used(arena) {
+  return arena.used
+}
+
+export fn arena_remaining(arena) {
+  return arena_current_remaining_impl(arena)
+}
+
+export fn arena_total_remaining(arena) {
+  return arena_total_capacity_impl(arena) - arena.used
+}
+
+export fn arena_mark_depth(arena) {
+  return length(arena.marks)
+}
+
+export fn arena_is_empty(arena) {
+  return arena.used == 0L
+}
+
+export fn arena_chunk_count(arena) {
+  return arena.active_chunks
+}
+
+export fn arena_chunk_alignment_mod(arena, chunk_id, alignment_bytes) {
+  let requested = arena_validate_alignment(alignment_bytes)
+  let chunk_state = arena_get_chunk(arena, chunk_id)
+  let byte_offset = (chunk_state.global_start - 1L) * arena.slot_bytes
+  return byte_offset % requested
+}
+
+export fn arena_span_stop(span) {
+  return arena_span_stop_impl(span)
+}
+
+export fn arena_span_global_start(span) {
+  return span.global_start
+}
+
+export fn arena_span_global_stop(span) {
+  return arena_span_global_stop_impl(span)
+}
+
+export fn arena_alignment_slots(arena, alignment_bytes) {
+  let requested = arena_validate_alignment(alignment_bytes)
+  return arena_alignment_slots_impl(arena.slot_bytes, requested)
+}
+
+export fn arena_alignment_padding(arena, alignment_bytes) {
+  let requested = arena_validate_alignment(alignment_bytes)
+  return arena_alignment_padding_impl(arena.used, arena.slot_bytes, requested)
+}
+
+export fn arena_contains(arena, span) {
+  if (span.chunk < 1L) {
+    return false
+  }
+
+  if (span.chunk > arena.active_chunks) {
+    return false
+  }
+
+  if (span.start < 1L) {
+    return false
+  }
+
+  if (span.len < 0L) {
+    return false
+  }
+
+  let chunk_state = arena_get_chunk(arena, span.chunk)
+
+  if (span.len == 0L) {
+    return span.start <= chunk_state.used + 1L
+  }
+
+  return arena_span_stop_impl(span) <= chunk_state.used
+}
+
+export fn arena_reserve(arena, additional) {
+  let required_slots = arena_require_non_negative(additional, "additional")
+  if (required_slots <= arena_current_remaining_impl(arena)) {
+    return arena
+  }
+
+  return arena_activate_numeric_chunk_impl(arena, arena.active_chunks + 1L, required_slots)
+}
+
+export fn arena_align(arena, alignment_bytes) {
+  let requested = arena_validate_alignment(alignment_bytes)
+  let padding_slots = arena_alignment_padding_impl(arena.used, arena.slot_bytes, requested)
+  let chunk_state = arena_current_chunk_impl(arena)
+  let zero_span = arena_make_span(arena.current_chunk, chunk_state.used + 1L, 0L, arena.used + 1L)
+
+  if (padding_slots <= 0L) {
+    return arena_make_align_result(arena, 0L, zero_span)
+  }
+
+  arena = arena_ensure_numeric_space_impl(arena, padding_slots)
+  let active_chunk_id = arena.current_chunk
+  let active_chunk = arena_get_chunk(arena, active_chunk_id)
+  let local_start = active_chunk.used + 1L
+  let global_slot_start = active_chunk.global_start + active_chunk.used
+  let padding_span = arena_make_span(active_chunk_id, local_start, padding_slots, global_slot_start)
+
+  for i in 1L..padding_slots {
+    active_chunk.buffer[local_start + i - 1L] = 0.0
+  }
+
+  active_chunk.used = active_chunk.used + padding_slots
+  arena = arena_set_chunk(arena, active_chunk_id, active_chunk)
+  arena.used = arena.used + padding_slots
+  return arena_make_align_result(arena, padding_slots, padding_span)
+}
+
+export fn arena_alloc(arena, len) {
+  let count = arena_require_non_negative(len, "len")
+  arena = arena_ensure_numeric_space_impl(arena, count)
+  let active_chunk_id = arena.current_chunk
+  let active_chunk = arena_get_chunk(arena, active_chunk_id)
+  let local_start = active_chunk.used + 1L
+  let global_slot_start = active_chunk.global_start + active_chunk.used
+  let span_words = arena_make_span_words(active_chunk_id, local_start, count, global_slot_start)
+  let out = NULL
+
+  active_chunk.used = active_chunk.used + count
+  arena = arena_set_chunk(arena, active_chunk_id, active_chunk)
+  arena.used = arena.used + count
+
+  out = rr_field_set(out, "arena", arena)
+  out = rr_field_set(out, "span", arena_span_from_words(span_words))
+  return out
+}
+
+export fn arena_alloc_aligned(arena, len, alignment_bytes) {
+  let aligned = arena_align(arena, alignment_bytes)
+  let count = arena_require_non_negative(len, "len")
+  let reserved = arena_alloc(aligned.arena, count)
+  let out = NULL
+
+  out = rr_field_set(out, "arena", reserved.arena)
+  out = rr_field_set(out, "span", reserved.span)
+  out = rr_field_set(out, "padding", aligned.padding)
+  out = rr_field_set(out, "pad_span", aligned.pad_span)
+  return out
+}
+
+export fn arena_store(arena, span, values) {
+  let checked_span = arena_validate_span(arena, span)
+
+  if (length(values) != checked_span.len) {
+    arena_error("store length must match span.len")
+  }
+
+  if (checked_span.len <= 0L) {
+    return arena
+  }
+
+  let chunk_state = arena_get_chunk(arena, checked_span.chunk)
+  for i in 1L..checked_span.len {
+    chunk_state.buffer[checked_span.start + i - 1L] = values[i]
+  }
+
+  return arena_set_chunk(arena, checked_span.chunk, chunk_state)
+}
+
+export fn arena_alloc_slice(arena, values) {
+  let count = length(values)
+  arena = arena_ensure_numeric_space_impl(arena, count)
+  let active_chunk_id = arena.current_chunk
+  let active_chunk = arena_get_chunk(arena, active_chunk_id)
+  let local_start = active_chunk.used + 1L
+  let global_slot_start = active_chunk.global_start + active_chunk.used
+  let span_words = arena_make_span_words(active_chunk_id, local_start, count, global_slot_start)
+  let out = NULL
+
+  if (count > 0L) {
+    for i in 1L..count {
+      active_chunk.buffer[local_start + i - 1L] = values[i]
+    }
+  }
+
+  arena = arena_set_chunk(arena, active_chunk_id, active_chunk)
+  let committed_chunk = arena_get_chunk(arena, active_chunk_id)
+  committed_chunk.used = committed_chunk.used + count
+  arena = arena_set_chunk(arena, active_chunk_id, committed_chunk)
+  arena.used = arena.used + count
+
+  out = rr_field_set(out, "arena", arena)
+  out = rr_field_set(out, "span", arena_span_from_words(span_words))
+  return out
+}
+
+export fn arena_alloc_slice_aligned(arena, values, alignment_bytes) {
+  let aligned = arena_align(arena, alignment_bytes)
+  let reserved = arena_alloc_slice(aligned.arena, values)
+  let out = NULL
+
+  out = rr_field_set(out, "arena", reserved.arena)
+  out = rr_field_set(out, "span", reserved.span)
+  out = rr_field_set(out, "padding", aligned.padding)
+  out = rr_field_set(out, "pad_span", aligned.pad_span)
+  return out
+}
+
+export fn arena_push(arena, value) {
+  arena = arena_ensure_numeric_space_impl(arena, 1L)
+  let active_chunk_id = arena.current_chunk
+  let active_chunk = arena_get_chunk(arena, active_chunk_id)
+  let local_start = active_chunk.used + 1L
+  let global_slot_start = active_chunk.global_start + active_chunk.used
+  let span_words = arena_make_span_words(active_chunk_id, local_start, 1L, global_slot_start)
+  let out = NULL
+
+  active_chunk.buffer[local_start] = value
+  active_chunk.used = active_chunk.used + 1L
+  arena = arena_set_chunk(arena, active_chunk_id, active_chunk)
+  arena.used = arena.used + 1L
+
+  out = rr_field_set(out, "arena", arena)
+  out = rr_field_set(out, "span", arena_span_from_words(span_words))
+  out = rr_field_set(out, "index", local_start)
+  return out
+}
+
+export fn arena_push_aligned(arena, value, alignment_bytes) {
+  let aligned = arena_align(arena, alignment_bytes)
+  let pushed = arena_push(aligned.arena, value)
+  let out = NULL
+
+  out = rr_field_set(out, "arena", pushed.arena)
+  out = rr_field_set(out, "span", pushed.span)
+  out = rr_field_set(out, "index", pushed.index)
+  out = rr_field_set(out, "padding", aligned.padding)
+  out = rr_field_set(out, "pad_span", aligned.pad_span)
+  return out
+}
+
+export fn arena_fill(arena, span, value) {
+  let checked_span = arena_validate_span(arena, span)
+
+  if (checked_span.len <= 0L) {
+    return arena
+  }
+
+  let chunk_state = arena_get_chunk(arena, checked_span.chunk)
+  for i in 1L..checked_span.len {
+    chunk_state.buffer[checked_span.start + i - 1L] = value
+  }
+
+  return arena_set_chunk(arena, checked_span.chunk, chunk_state)
+}
+
+export fn arena_get(arena, span, offset) {
+  let checked_span = arena_validate_span(arena, span)
+  let slot_index = arena_span_index(checked_span, offset)
+  let chunk_state = arena_get_chunk(arena, checked_span.chunk)
+  return chunk_state.buffer[slot_index]
+}
+
+export fn arena_first(arena, span) {
+  return arena_get(arena, span, 1L)
+}
+
+export fn arena_set(arena, span, offset, value) {
+  let checked_span = arena_validate_span(arena, span)
+  let slot_index = arena_span_index(checked_span, offset)
+  let chunk_state = arena_get_chunk(arena, checked_span.chunk)
+
+  chunk_state.buffer[slot_index] = value
+  return arena_set_chunk(arena, checked_span.chunk, chunk_state)
+}
+
+export fn arena_load(arena, span) {
+  let checked_span = arena_validate_span(arena, span)
+  let out = numeric(checked_span.len)
+
+  if (checked_span.len <= 0L) {
+    return out
+  }
+
+  let chunk_state = arena_get_chunk(arena, checked_span.chunk)
+  for i in 1L..checked_span.len {
+    out[i] = chunk_state.buffer[checked_span.start + i - 1L]
+  }
+
+  return out
+}
+
+export fn arena_snapshot(arena) {
+  let out = numeric(arena.used)
+
+  if (arena.used <= 0L) {
+    return out
+  }
+
+  for chunk_id in 1L..arena.active_chunks {
+    let chunk_state = arena_get_chunk(arena, chunk_id)
+    if (chunk_state.used > 0L) {
+      for local_index in 1L..chunk_state.used {
+        out[chunk_state.global_start + local_index - 1L] = chunk_state.buffer[local_index]
+      }
+    }
+  }
+
+  return out
+}
+
+export fn arena_mark(arena) {
+  let saved_mark = arena.used
+  let marked_arena = arena
+  let out = NULL
+
+  marked_arena.marks = c(marked_arena.marks, saved_mark)
+  out = rr_field_set(out, "arena", marked_arena)
+  out = rr_field_set(out, "mark", saved_mark)
+  return out
+}
+
+export fn arena_rewind(arena, mark_value) {
+  let target = arena_require_non_negative(mark_value, "mark")
+
+  if (target > arena.used) {
+    arena_error("mark exceeds arena.used")
+  }
+
+  let target_chunk_id = 1L
+  let local_used = target
+
+  for chunk_id in 1L..arena.active_chunks {
+    let chunk_state = arena_get_chunk(arena, chunk_id)
+    let chunk_start = chunk_state.global_start
+    let chunk_stop = chunk_start + chunk_state.used - 1L
+
+    if (target < chunk_start) {
+      target_chunk_id = chunk_id
+      local_used = 0L
+      break
+    }
+
+    if (chunk_state.used <= 0L || target <= chunk_stop) {
+      target_chunk_id = chunk_id
+      local_used = target - chunk_start + 1L
+      break
+    }
+
+    target_chunk_id = chunk_id
+    local_used = chunk_state.used
+  }
+
+  for chunk_id in 1L..arena.active_chunks {
+    let chunk_state = arena_get_chunk(arena, chunk_id)
+
+    if (chunk_id < target_chunk_id) {
+      arena = arena_set_chunk(arena, chunk_id, chunk_state)
+    } else if (chunk_id == target_chunk_id) {
+      chunk_state.used = local_used
+      arena = arena_set_chunk(arena, chunk_id, chunk_state)
+    } else {
+      chunk_state.used = 0L
+      arena = arena_set_chunk(arena, chunk_id, chunk_state)
+    }
+  }
+
+  arena.used = target
+  arena.active_chunks = target_chunk_id
+  arena.current_chunk = target_chunk_id
+  arena.marks = arena_trim_marks(arena.marks, target)
+  return arena
+}
+
+export fn arena_rewind_last(arena) {
+  let depth = length(arena.marks)
+  if (depth <= 0L) {
+    arena_error("no stored mark to rewind")
+  }
+
+  return arena_rewind(arena, arena.marks[depth])
+}
+
+export fn arena_reset(arena) {
+  return arena_rewind(arena, 0L)
+}
+
+export fn arena_stats(arena) {
+  let total_capacity = arena_total_capacity_impl(arena)
+  let current_remaining = arena_current_remaining_impl(arena)
+  let out = NULL
+
+  out = rr_field_set(out, "used", arena.used)
+  out = rr_field_set(out, "capacity", total_capacity)
+  out = rr_field_set(out, "current_capacity", arena_current_chunk_impl(arena).capacity)
+  out = rr_field_set(out, "remaining", current_remaining)
+  out = rr_field_set(out, "total_remaining", total_capacity - arena.used)
+  out = rr_field_set(out, "chained_slack", arena_chained_slack_impl(arena))
+  out = rr_field_set(out, "active_chunks", arena.active_chunks)
+  out = rr_field_set(out, "current_chunk", arena.current_chunk)
+  out = rr_field_set(out, "slot_bytes", arena.slot_bytes)
+  out = rr_field_set(out, "hardware_alignment", 0L)
+  out = rr_field_set(out, "mark_depth", length(arena.marks))
+  return out
+}
+
+export fn string_pool_new(requested_capacity) {
+  let storage_state = string_storage_new(requested_capacity)
+  let out = NULL
+
+  out = rr_field_set(out, "storage", storage_state)
+  out = rr_field_set(out, "keys", character(0L))
+  out = rr_field_set(out, "chunk_ids", integer(0L))
+  out = rr_field_set(out, "starts", integer(0L))
+  out = rr_field_set(out, "lens", integer(0L))
+  out = rr_field_set(out, "global_starts", integer(0L))
+  return out
+}
+
+export fn string_pool_default() {
+  return string_pool_new(64L)
+}
+
+export fn string_pool_count(pool) {
+  return length(pool.keys)
+}
+
+export fn string_pool_find(pool, text) {
+  return base.as.integer(base.match(text, pool.keys, nomatch = 0L))
+}
+
+export fn string_pool_contains(pool, text) {
+  return string_pool_find(pool, text) > 0L
+}
+
+export fn string_pool_span(pool, pool_id) {
+  let valid_id = string_pool_validate_id(pool, pool_id)
+  return arena_make_span(
+    pool.chunk_ids[valid_id],
+    pool.starts[valid_id],
+    pool.lens[valid_id],
+    pool.global_starts[valid_id]
+  )
+}
+
+export fn string_pool_intern(pool, text) {
+  let existing_id = string_pool_find(pool, text)
+  if (existing_id > 0L) {
+    return string_pool_make_result(pool, existing_id, string_pool_span(pool, existing_id), false)
+  }
+
+  let bytes = base.charToRaw(text)
+  let byte_count = length(bytes)
+  let backing_storage = pool.storage
+  let storage_state = arena_ensure_raw_space_impl(backing_storage, byte_count)
+  let active_chunk_id = storage_state.current_chunk
+  let active_chunk = arena_get_chunk(storage_state, active_chunk_id)
+  let local_start = active_chunk.used + 1L
+  let global_start = active_chunk.global_start + active_chunk.used
+  let span_words = arena_make_span_words(active_chunk_id, local_start, byte_count, global_start)
+  let next_pool = pool
+  let next_id = length(pool.keys) + 1L
+
+  if (byte_count > 0L) {
+    for i in 1L..byte_count {
+      active_chunk.buffer[local_start + i - 1L] = bytes[i]
+    }
+  }
+
+  storage_state.chunks = rr_field_set(
+    storage_state.chunks,
+    arena_chunk_key(active_chunk_id),
+    active_chunk
+  )
+  let committed_chunk = rr_field_get(storage_state.chunks, arena_chunk_key(active_chunk_id))
+  committed_chunk.used = committed_chunk.used + byte_count
+  storage_state.chunks = rr_field_set(
+    storage_state.chunks,
+    arena_chunk_key(active_chunk_id),
+    committed_chunk
+  )
+  let final_state = storage_state
+  final_state.used = final_state.used + byte_count
+
+  let span_handle = arena_span_from_words(span_words)
+
+  next_pool.storage = final_state
+  next_pool.keys = c(next_pool.keys, text)
+  next_pool.chunk_ids = base.as.integer(c(next_pool.chunk_ids, span_handle.chunk))
+  next_pool.starts = base.as.integer(c(next_pool.starts, span_handle.start))
+  next_pool.lens = base.as.integer(c(next_pool.lens, span_handle.len))
+  next_pool.global_starts = base.as.integer(c(next_pool.global_starts, span_handle.global_start))
+
+  return string_pool_make_result(next_pool, next_id, span_handle, true)
+}
+
+export fn string_pool_get(pool, pool_id) {
+  let span_handle = string_pool_span(pool, pool_id)
+  let backing_storage = pool.storage
+  let bytes = string_storage_load(backing_storage, span_handle)
+  return base.rawToChar(bytes)
+}
+
+export fn string_pool_mark(pool) {
+  let backing_storage = pool.storage
+  let marked = string_storage_mark(backing_storage)
+  let next_pool = pool
+  let mark_record = NULL
+
+  next_pool.storage = marked.state
+  mark_record = rr_field_set(mark_record, "byte_mark", marked.mark)
+  mark_record = rr_field_set(mark_record, "string_count", length(pool.keys))
+  return string_pool_make_mark_result(next_pool, mark_record)
+}
+
+export fn string_pool_rewind(pool, mark_record) {
+  let target_count = arena_require_non_negative(mark_record.string_count, "string_count")
+  let next_pool = pool
+  let backing_storage = next_pool.storage
+
+  next_pool.storage = string_storage_rewind(backing_storage, mark_record.byte_mark)
+  next_pool.keys = string_pool_take_chars(next_pool.keys, target_count)
+  next_pool.chunk_ids = string_pool_take_ints(next_pool.chunk_ids, target_count)
+  next_pool.starts = string_pool_take_ints(next_pool.starts, target_count)
+  next_pool.lens = string_pool_take_ints(next_pool.lens, target_count)
+  next_pool.global_starts = string_pool_take_ints(next_pool.global_starts, target_count)
+  return next_pool
+}
+
+export fn string_pool_stats(pool) {
+  let backing_storage = pool.storage
+  let used_bytes = backing_storage.used
+  let total_capacity = arena_total_capacity_impl(backing_storage)
+  let out = NULL
+
+  out = rr_field_set(out, "count", length(pool.keys))
+  out = rr_field_set(out, "used", used_bytes)
+  out = rr_field_set(out, "capacity", total_capacity)
+  out = rr_field_set(out, "active_chunks", backing_storage.active_chunks)
+  out = rr_field_set(out, "slot_bytes", 1L)
+  return out
+}
